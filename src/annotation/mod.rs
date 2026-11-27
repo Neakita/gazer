@@ -3,10 +3,29 @@ mod drawer;
 use crate::annotation::drawer::State as Drawer;
 use eframe::{Frame, NativeOptions};
 use egui::{
-    CentralPanel, Panel, PointerButton, Rect, Response, ScrollArea, Sense, Ui, Vec2,
-    ViewportBuilder,
+    CentralPanel, Context, ImageData, Panel, PointerButton, Rect, Response, ScrollArea, Sense,
+    Spinner, TextureFilter, TextureOptions, TextureWrapMode, Ui, Vec2, ViewportBuilder,
+    epaint::TextureManager, load::SizedTexture, mutex::RwLock,
 };
-use std::{fs, ops::Range};
+use image::imageops::FilterType;
+use ringbuf::{
+    SharedRb,
+    storage::Heap,
+    traits::{Consumer, Producer, Split},
+    wrap::caching::Caching,
+};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    fs,
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+use tracing::instrument;
 
 pub(super) fn run_gui() {
     let options = NativeOptions {
@@ -16,10 +35,7 @@ pub(super) fn run_gui() {
     eframe::run_native(
         "Gazer",
         options,
-        Box::new(|cc| {
-            egui_extras::install_image_loaders(&cc.egui_ctx);
-            Ok(Box::new(State::new()))
-        }),
+        Box::new(|cc| Ok(Box::new(State::new(&cc.egui_ctx)))),
     )
     .unwrap();
 }
@@ -30,57 +46,217 @@ struct State {
     drawer: Drawer,
 }
 
-struct Images {
-    uris: Vec<String>,
-    resolved: Range<usize>,
-    selected: Option<usize>,
-}
-
 impl State {
-    fn new() -> Self {
+    fn new(context: &Context) -> Self {
         Self {
-            images: Images::new(images_uris()),
+            images: Images::new(images_names(), context.tex_manager()),
             scene: Rect::ZERO,
             drawer: Drawer::default(),
         }
     }
 }
 
+struct Images {
+    files: Vec<String>,
+    thumbnails: Resolver,
+    selected: Option<Selected>,
+}
+
 impl Images {
-    fn new(uris: Vec<String>) -> Self {
+    fn fetch(&mut self) {
+        for (index, image_kind, cancelled, texture) in self.thumbnails.responses.pop_iter() {
+            if cancelled.load(Ordering::Acquire) {
+                self.thumbnails.texture_manager.write().free(texture.id);
+                continue;
+            }
+            match image_kind {
+                ImageKind::Thumbnail => {
+                    self.thumbnails
+                        .textures
+                        .insert(index, RequestedTexture::Loaded(texture))
+                        .unwrap();
+                }
+                ImageKind::Full => {
+                    let Some(selected) = &mut self.selected else {
+                        self.thumbnails.texture_manager.write().free(texture.id);
+                        continue;
+                    };
+                    selected.texture = RequestedTexture::Loaded(texture);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ImageKind {
+    Thumbnail,
+    Full,
+}
+
+struct Resolver {
+    range: Range<usize>,
+    textures: HashMap<usize, RequestedTexture>,
+    requests: Caching<Arc<SharedRb<Heap<(usize, ImageKind, Arc<AtomicBool>)>>>, true, false>,
+    responses: Caching<
+        Arc<SharedRb<Heap<(usize, ImageKind, Arc<AtomicBool>, SizedTexture)>>>,
+        false,
+        true,
+    >,
+    texture_manager: Arc<RwLock<TextureManager>>,
+}
+
+enum RequestedTexture {
+    Requested(Arc<AtomicBool>),
+    Loaded(SizedTexture),
+}
+
+impl Resolver {
+    fn start(files: Vec<String>, texture_manager: Arc<RwLock<TextureManager>>) -> Self {
+        let (request_prod, mut request_cons) =
+            ringbuf::HeapRb::<(usize, ImageKind, Arc<AtomicBool>)>::new(32).split();
+        let (mut response_prod, response_cons) =
+            ringbuf::HeapRb::<(usize, ImageKind, Arc<AtomicBool>, SizedTexture)>::new(8).split();
+        {
+            let texture_manager = Arc::clone(&texture_manager);
+            thread::spawn(move || {
+                loop {
+                    let Some((index, image_kind, mut cancelled)) = request_cons.try_pop() else {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    };
+                    if cancelled.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let mut texture =
+                        load_image(&mut texture_manager.write(), &files[index], image_kind);
+                    while let Err(response) =
+                        response_prod.try_push((index, image_kind, cancelled, texture))
+                    {
+                        cancelled = response.2;
+                        texture = response.3;
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            });
+        }
         Self {
-            uris,
-            resolved: Range::default(),
+            range: Range::default(),
+            textures: HashMap::default(),
+            requests: request_prod,
+            responses: response_cons,
+            texture_manager,
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<SizedTexture> {
+        match self.textures[&index] {
+            RequestedTexture::Requested(_) => None,
+            RequestedTexture::Loaded(texture) => Some(texture),
+        }
+    }
+
+    fn set_range(&mut self, range: &Range<usize>) {
+        if self.range == *range {
+            return;
+        }
+        for texture in self.take_textures_to_forget(range).collect::<Vec<_>>() {
+            match texture {
+                RequestedTexture::Requested(cancelled) => cancelled.store(true, Ordering::Release),
+                RequestedTexture::Loaded(texture) => self.texture_manager.write().free(texture.id),
+            }
+        }
+        for index in range.clone() {
+            let Entry::Vacant(vacant_entry) = self.textures.entry(index) else {
+                continue;
+            };
+            let cancelled = Arc::new(AtomicBool::default());
+            self.requests
+                .try_push((index, ImageKind::Thumbnail, cancelled.clone()))
+                .unwrap();
+            vacant_entry.insert(RequestedTexture::Requested(cancelled));
+        }
+        self.range.clone_from(range);
+    }
+
+    fn take_textures_to_forget(
+        &mut self,
+        range: &Range<usize>,
+    ) -> impl Iterator<Item = RequestedTexture> {
+        let resolved = &self.range;
+        let before = resolved.start.min(range.start)..range.start;
+        let after = range.end.min(resolved.end)..resolved.end;
+        let indexes = before.chain(after);
+        indexes.filter_map(|index| self.textures.remove(&index))
+    }
+
+    fn indexes_to_forget(&self, range: &Range<usize>) -> impl Iterator<Item = usize> {
+        let (before, after) = self.ranges_to_forget(range);
+        before.chain(after)
+    }
+
+    fn ranges_to_forget(&self, range: &Range<usize>) -> (Range<usize>, Range<usize>) {
+        let resolved = &self.range;
+        let before = resolved.start.min(range.start)..range.start;
+        let after = range.end.min(resolved.end)..resolved.end;
+        (before, after)
+    }
+}
+
+struct Selected {
+    index: usize,
+    texture: RequestedTexture,
+}
+
+impl Images {
+    fn new(files: Vec<String>, texture_manager: Arc<RwLock<TextureManager>>) -> Self {
+        Self {
+            files: files.clone(),
+            thumbnails: Resolver::start(files, texture_manager),
             selected: None,
         }
     }
 
-    fn to_forget(&self, range: &Range<usize>) -> impl Iterator<Item = &String> {
-        self.indexes_to_forget(range).map(|index| &self.uris[index])
-    }
-
-    fn indexes_to_forget(&self, range: &Range<usize>) -> impl Iterator<Item = usize> {
-        let resolved = &self.resolved;
-        let before = resolved.start.min(range.start)..range.start;
-        let after = range.end.min(resolved.end)..resolved.end;
-        before.chain(after).filter(|x| Some(*x) != self.selected)
-    }
-
     fn len(&self) -> usize {
-        self.uris.len()
-    }
-
-    fn selected_uri(&self) -> Option<&str> {
-        self.selected.map(|index| self.uris[index].as_str())
+        self.files.len()
     }
 }
 
-fn images_uris() -> Vec<String> {
+#[allow(clippy::cast_precision_loss)]
+fn load_image(texture_manager: &mut TextureManager, file: &str, kind: ImageKind) -> SizedTexture {
+    let image = image::open(file).unwrap();
+    let image = match kind {
+        ImageKind::Thumbnail => image.resize_to_fill(50, 50, FilterType::Nearest),
+        ImageKind::Full => image,
+    };
+    let width = image.width();
+    let height = image.height();
+    let buffer = image.to_rgba8();
+    let pixels = buffer.as_flat_samples();
+    let image =
+        egui::ColorImage::from_rgba_unmultiplied([width as _, height as _], pixels.as_slice());
+    let image = ImageData::Color(Arc::new(image));
+    let id = texture_manager.alloc(
+        file.to_owned(),
+        image,
+        TextureOptions {
+            magnification: TextureFilter::Nearest,
+            minification: TextureFilter::Nearest,
+            wrap_mode: TextureWrapMode::ClampToEdge,
+            mipmap_mode: None,
+        },
+    );
+    SizedTexture {
+        id,
+        size: Vec2::new(width as f32, height as f32),
+    }
+}
+
+fn images_names() -> Vec<String> {
     let directory = std::env::current_dir().unwrap();
     fs::read_dir(directory)
         .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .map(|path| format!("file://{}", path.display()))
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect()
 }
 
@@ -94,43 +270,47 @@ impl eframe::App for State {
 fn images(ui: &mut Ui, images: &mut Images) {
     Panel::left("Images panel").show(ui, |ui| {
         const ROW_HEIGHT: f32 = 200.0;
-        ScrollArea::vertical().show_rows(ui, ROW_HEIGHT, images.len(), |ui, range| {
-            forget(ui, images.to_forget(&range));
-            images.resolved.clone_from(&range);
-            for index in range.clone() {
-                let uri = &images.uris[index];
-                let image = egui::Image::new(uri);
-                let button = egui::Button::new(image).selected(Some(index) == images.selected);
-                if ui
-                    .add_sized([ui.available_width(), ROW_HEIGHT], button)
-                    .clicked()
-                {
-                    forget_selected(images, ui);
-                    images.selected = Some(index);
+        ScrollArea::vertical().max_width(300.0).show_rows(
+            ui,
+            ROW_HEIGHT,
+            images.len(),
+            |ui, range| {
+                images.thumbnails.set_range(&range);
+                images.fetch();
+                for index in range.clone() {
+                    let Some(texture) = images.thumbnails.get(index) else {
+                        ui.add_sized([ui.available_width(), ROW_HEIGHT], Spinner::new());
+                        continue;
+                    };
+                    let image =
+                        egui::Image::new(texture).fit_to_exact_size(Vec2::new(200.0, 200.0));
+                    let button = egui::Button::new(image)
+                        .selected(images.selected.as_ref().is_some_and(|x| index == x.index));
+                    if ui.add_sized([ROW_HEIGHT, ROW_HEIGHT], button).clicked() {
+                        let cancelled = Arc::new(AtomicBool::default());
+                        images
+                            .thumbnails
+                            .requests
+                            .try_push((index, ImageKind::Full, cancelled.clone()))
+                            .unwrap();
+                        images.selected = Some(Selected {
+                            index,
+                            texture: RequestedTexture::Requested(cancelled),
+                        });
+                    }
                 }
-            }
-        })
+            },
+        )
     });
 }
 
-fn forget_selected(images: &mut Images, ui: &mut Ui) {
-    if let Some(selected_image) = images.selected
-        && !images.resolved.contains(&selected_image)
-    {
-        let uri = &images.uris[selected_image];
-        ui.forget_image(uri);
-    }
-}
-
-fn forget<'a>(ui: &mut Ui, images: impl Iterator<Item = &'a String>) {
-    for uri in images {
-        ui.forget_image(uri);
-    }
-}
-
 fn center(state: &mut State, ui: &mut Ui) {
-    let Some(uri) = state.images.selected_uri() else {
+    let Some(Selected { texture, .. }) = state.images.selected.as_ref() else {
         return;
+    };
+    let texture = match texture {
+        RequestedTexture::Requested(_) => return,
+        RequestedTexture::Loaded(texture) => texture,
     };
     CentralPanel::no_frame().show(ui, |ui| {
         let mut pan_delta = Vec2::ZERO;
@@ -138,7 +318,7 @@ fn center(state: &mut State, ui: &mut Ui) {
             .scroll_zooms(true)
             .zoom_range(1.0..=f32::INFINITY)
             .show(ui, &mut state.scene, |ui| {
-                let response = ui.image(uri).interact(Sense::DRAG);
+                let response = ui.image(*texture).interact(Sense::DRAG);
                 drawer::update(&mut state.drawer, &response, ui);
                 pan(&response, &mut pan_delta);
             });
