@@ -9,8 +9,9 @@ use evdev::KeyCode;
 use image::codecs::png::CompressionType;
 use snafu::{ResultExt, Snafu};
 use std::{fmt::Display, path::Path};
+use tracing_chrome::ChromeLayerBuilder;
 use tracing_subscriber::{
-    EnvFilter,
+    EnvFilter, Layer,
     fmt::{self, format::FmtSpan},
     layer::SubscriberExt,
     util::SubscriberInitExt,
@@ -33,7 +34,15 @@ enum Command {
 #[tokio::main]
 #[snafu::report]
 async fn main() -> Result<(), Error> {
-    registry_subscriber();
+    let (chrome_layer, _guard) = ChromeLayerBuilder::new().build();
+    tracing_subscriber::registry()
+        .with(
+            fmt::layer()
+                .with_span_events(FmtSpan::CLOSE)
+                .with_filter(EnvFilter::from_default_env()),
+        )
+        .with(chrome_layer)
+        .init();
     match Command::parse() {
         Command::Capture {
             node,
@@ -47,13 +56,6 @@ async fn main() -> Result<(), Error> {
             Ok(())
         }
     }
-}
-
-fn registry_subscriber() {
-    tracing_subscriber::registry()
-        .with(fmt::layer().with_span_events(FmtSpan::CLOSE))
-        .with(EnvFilter::from_default_env())
-        .init();
 }
 
 #[derive(Clone, ValueEnum)]
