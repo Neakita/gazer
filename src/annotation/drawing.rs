@@ -1,7 +1,14 @@
+use std::{
+    fs::{self, File},
+    io::{BufRead, BufReader, BufWriter, ErrorKind, Write},
+    path::Path,
+    str::FromStr,
+};
+
 use crate::annotation::State;
 use egui::{
     Align, Align2, Color32, CursorIcon, PointerButton, Pos2, Rect, Response, Stroke, StrokeKind,
-    TextStyle, Ui,
+    TextStyle, Ui, Vec2,
 };
 use itertools::Itertools;
 
@@ -14,12 +21,6 @@ pub(super) struct Drawer {
 }
 
 impl Drawer {
-    fn drag(&mut self, ui: &Ui, response: &Response) {
-        self.start_drag(ui, response);
-        self.update_drag(response);
-        end_drag(response, &mut self.drag);
-    }
-
     fn start_drag(&mut self, ui: &Ui, response: &Response) {
         let Some(pos) = response.hover_pos() else {
             return;
@@ -75,6 +76,60 @@ impl Drawer {
                 Rect::from_two_pos(Pos2::new(x1, y1), Pos2::new(x2, y2));
         }
     }
+
+    pub(super) fn save_objects(&self, file: &str) {
+        let file = Path::new(file).with_extension("txt");
+        if self.objects.is_empty() {
+            if let Err(error) = fs::remove_file(file)
+                && error.kind() != ErrorKind::NotFound
+            {
+                tracing::error!(%error);
+            }
+            return;
+        }
+        let file = File::create(file).unwrap();
+        let mut file = BufWriter::new(file);
+        for object in &self.objects {
+            writeln!(
+                file,
+                "{} {} {} {} {}",
+                object.class,
+                object.bounding.left(),
+                object.bounding.top(),
+                object.bounding.width(),
+                object.bounding.height()
+            )
+            .unwrap();
+        }
+    }
+
+    pub(super) fn load_objects(&mut self, file: &str) {
+        self.objects.clear();
+        let file = Path::new(file).with_extension("txt");
+        let file = match File::open(file) {
+            Ok(file) => file,
+            Err(error) => {
+                if error.kind() != ErrorKind::NotFound {
+                    tracing::error!(%error);
+                }
+                return;
+            }
+        };
+        let file = BufReader::new(file);
+        let objects = file.lines().map(|line| parse_object(&line.unwrap()));
+        self.objects.extend(objects);
+    }
+}
+
+fn parse_object(str: &str) -> Object {
+    let mut fields = str.split_whitespace();
+    let class = usize::from_str(fields.next().unwrap()).unwrap();
+    let left = f32::from_str(fields.next().unwrap()).unwrap();
+    let top = f32::from_str(fields.next().unwrap()).unwrap();
+    let width = f32::from_str(fields.next().unwrap()).unwrap();
+    let height = f32::from_str(fields.next().unwrap()).unwrap();
+    let bounding = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height));
+    Object { bounding, class }
 }
 
 #[derive(Clone, Copy)]
@@ -90,12 +145,18 @@ struct Drag {
 }
 
 impl State {
+    fn drag(&mut self, ui: &Ui, response: &Response) {
+        self.drawer.start_drag(ui, response);
+        self.drawer.update_drag(response);
+        self.end_drag(response);
+    }
+
     pub(super) fn drawer_update(&mut self, response: &Response, ui: &Ui) {
         if let Some(pos) = response.hover_pos() {
             self.drawer.last_pos = pos;
         }
         self.draw(ui, response);
-        self.drawer.drag(ui, response);
+        self.drag(ui, response);
         self.display_objects(ui);
     }
 
@@ -144,13 +205,23 @@ impl State {
                 class: self.tooling.selected_class,
             };
             self.drawer.objects.push(object);
+            self.save_objects();
         }
     }
-}
 
-fn end_drag(response: &Response, drag: &mut Option<Drag>) {
-    if response.drag_stopped_by(PointerButton::Primary) {
-        *drag = None;
+    fn end_drag(&mut self, response: &Response) {
+        if response.drag_stopped_by(PointerButton::Primary) {
+            self.drawer.drag = None;
+            self.save_objects();
+        }
+    }
+
+    fn save_objects(&self) {
+        let Some(index) = self.gallery.selected_image_index else {
+            return;
+        };
+        let file = &self.files[index];
+        self.drawer.save_objects(file);
     }
 }
 

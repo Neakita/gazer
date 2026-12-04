@@ -29,7 +29,7 @@ pub(super) struct Worker {
 impl Worker {
     #[allow(clippy::cast_precision_loss)]
     pub(super) fn start(
-        files: Vec<String>,
+        files: Arc<[String]>,
         texture_manager: Arc<RwLock<TextureManager>>,
         context: Context,
     ) -> Self {

@@ -29,7 +29,7 @@ impl View {
 }
 
 impl State {
-    pub(super) fn center(&mut self, ui: &mut Ui) {
+    pub(super) fn drawer_layout(&mut self, ui: &mut Ui) {
         let Some((_, texture)) = self.view.loaded_texture else {
             return;
         };
